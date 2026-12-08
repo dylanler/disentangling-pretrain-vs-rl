@@ -1,0 +1,6 @@
+{
+  "framework": "vite",
+  "installCommand": "cd blog && npm install",
+  "buildCommand": "cd blog && npm run build",
+  "outputDirectory": "blog/dist"
+}
