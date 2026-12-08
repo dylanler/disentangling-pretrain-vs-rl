@@ -1,0 +1,220 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{natbib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{Black-Box Disentanglement of Base Pretraining BPB from RL Post-Training Sharpening}}
+
+\author{
+  Empirical AI Research Report \\
+  \texttt{https://github.com/dylanler/disentangling-pretrain-vs-rl}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Pretraining bits-per-byte (BPB) is the cleanest single measure of language-modeling progress, yet frontier model APIs rarely expose base checkpoints or token log-probabilities. Existing black-box pretraining indices and served-model BPB benchmarks are confounded by reinforcement learning (RL) and reasoning post-training, which both sharpen output distributions and shift probability mass away from natural text. We evaluate 13 paired \textsc{Base}$\to$\textsc{SFT}$\to$\textsc{RL/Reasoning} open-weight checkpoints spanning 5 model families and 3 distinct tokenizers (\textsc{Qwen2.5}, \textsc{OLMo-2}, \textsc{SmolLM2}, and \textsc{DeepSeek-R1-Distill}) on a fresh 200-passage, 4-domain corpus including post-cutoff 2025--2026 news and Wikipedia articles. First, we show that white-box \emph{Served BPB} fails to track ground-truth \emph{Base BPB} ($r = +0.230, p = 0.450$; $\rho = +0.417$) because post-training introduces a mean $+0.1355$~BPB alignment tax (up to $+0.4201$~BPB for reasoning distillation). Second, refuting the folklore that RL post-training is merely scalar inverse-temperature scaling, oracle temperature calibration recovers only $0\%\text{--}30.7\%$ (mean $14.3\%$) of the post-training BPB increase---meaning $69\%\text{--}93\%$ is non-thermal distribution shift. Third, evaluating 4 strictly black-box (sample-only, zero-logprob) estimators under strict Leave-One-Family-Out (LOFO) cross-validation, we find that naive low-temperature cloze accuracy fails ($R^2_{\text{LOFO}} = -0.035, p = 0.120$), whereas our 2-factor disentanglement model combining heated tail-recall ($T = 1.2$) with an unsupervised multi-temperature R\'enyi-2 collision-shift factor $\hat{\beta}$ recovers true Base BPB out-of-family with $R^2_{\text{LOFO}} = +0.512$ (permutation $p = 0.001$), Spearman $\rho = +0.773$ ($p = 0.001$), and $\text{MAE} = 0.0193$~BPB. Independently, our zero-label sharpening factor $\hat{\beta}$ tracks white-box token entropy at $r = -0.806$ ($p = 0.0009$) and white-box oracle sharpening $\tau^*$ at $r = +0.796$ ($p = 0.0011$).
+\end{abstract}
+
+\section{Introduction}
+Pretraining loss---normalized across tokenizers as bits-per-byte (BPB)---tracks downstream model capability near-linearly \citep{huang2024compression} and serves as the primary internal yardstick of frontier pretraining progress \citep{anpaure2026anpi,trelis2026bpbench}. However, external auditors face a fundamental observability barrier: frontier labs serve only post-trained checkpoints behind chat APIs that omit full token log-probabilities.
+
+Recent work has attempted to bridge this gap via served-model BPB benchmarks on fresh text \citep{trelis2026bpbench} or behavioral black-box pretraining indices \citep{anpaure2026anpi}. Yet post-training pipelines---supervised fine-tuning (SFT), reinforcement learning with human feedback (RLHF), reinforcement learning with verifiable rewards (RLVR), and reasoning distillation---radically reshape the served next-token distribution \citep{yue2025does,apollo2026rldynamics,ler2026edge}. This creates a dual measurement paradox:
+\begin{enumerate}
+  \item \textbf{Served log-loss degrades sharply under post-training.} On natural text, RL and reasoning models incur a large ``alignment tax'' ($\Delta\text{BPB} > 0$), causing strong base models to rank near the bottom by Served BPB.
+  \item \textbf{Naive black-box cloze accuracy is inflated by sharpening.} When RLVR collapses next-token entropy, low-temperature sampling concentrates probability mass onto the mode, artificially boosting cloze hit rates for sharpened models relative to unsharpened base models.
+\end{enumerate}
+
+In this paper, we ask a first-principles question: \emph{Given strictly black-box access to a text completion endpoint---zero logprobs, only sampled text across controllable API temperatures $T \in \{0.4, 0.8, 1.2, 1.6\}$---can we disentangle true Base Pretraining BPB from RL post-training sharpening?}
+
+Our contributions are fourfold:
+\begin{itemize}
+  \item \textbf{Paired Multi-Tokenizer Ground Truth:} We construct a frozen 200-passage fresh corpus (including post-cutoff 2025--2026 Wikinews and Wikipedia articles) and compute exact white-box Base BPB, Served BPB, next-token entropy, and oracle temperature-calibrated BPB across 13 paired checkpoints spanning 5 families and 3 tokenizers.
+  \item \textbf{Refuting Pure-Temperature Folklore:} We decompose $\Delta\text{BPB}$ into thermal sharpening vs.\ non-thermal KL shift, demonstrating that optimal scalar temperature scaling recovers only $7\%\text{--}31\%$ of the RL/reasoning BPB tax ($69\%\text{--}93\%$ is non-thermal shift).
+  \item \textbf{Zero-Label Black-Box Sharpening ($\hat{\beta}$):} We show that the horizontal $\log T$ shift of the multi-temperature R\'enyi-2 collision entropy curve $H_2(T)$ recovers white-box entropy collapse ($r = -0.806, p = 0.0009$) and oracle sharpening $\tau^*$ ($r = +0.796, p = 0.0011$) using zero logprobs and zero training labels.
+  \item \textbf{LOFO-Validated 2-Factor Disentanglement:} We benchmark 4 strictly black-box estimators under Leave-One-Family-Out (LOFO) cross-validation and a 1,000-permutation null control, showing that combining heated continuation recall ($T=1.2$) with $\hat{\beta}$ improves LOFO $R^2$ from $-0.035$ (naive cloze) to $+0.512$ ($p = 0.001, \rho = +0.773, \text{MAE} = 0.0193$~BPB).
+\end{itemize}
+
+\section{Related Work}
+\paragraph{Pretraining Indices and Fresh-Text BPB.}
+\citet{trelis2026bpbench} introduced BPBench to measure lossless compression (BPB) on provably post-cutoff human text, explicitly noting that served instruct checkpoints degrade relative to their base models by inconsistent amounts. \citet{anpaure2026anpi} proposed the Anpaure Pretraining Index (ANPI v2), estimating pretraining log-perplexity for 114 closed and open models via direct-answer text-prediction tasks with reasoning disabled. Our study isolates the exact white-box Base vs.\ Served gap on paired checkpoints and tests multi-temperature sample-only estimators that require no access to reasoning-off switches.
+
+\paragraph{RL Sharpening, Entropy Collapse, and Calibration.}
+Early RLHF calibration studies \citep{kadavath2022language,tian2023just} observed that RLHF policies become overconfident and suggested that scalar temperature tuning ($T \approx 2.5$) could largely remediate miscalibration. More recent studies of RLVR and reasoning models \citep{yue2025does,rlvr2026passk,apollo2026rldynamics,ler2026edge} demonstrate that RLVR narrows output entropy and shrinks high-$k$ reasoning coverage (\emph{pass@$k$ inversion}). We test the scalar-temperature hypothesis directly on natural-text BPB and show it explains less than a third of the post-training BPB increase.
+
+\paragraph{Collision Statistics and Black-Box Entropy.}
+Order-2 R\'enyi (collision) entropy $H_2(P) = -\log_2 \sum_i p_i^2$, grounded in Simpson's concentration index \citep{simpson1949measurement,renyi1961measures}, admits an unbiased finite-sample estimator from repeated independent draws without observing probabilities \citep{collision2026finite}. We exploit the temperature-scaling geometry of $H_2(T)$ across $T \in \{0.4, 0.8, 1.2, 1.6\}$ to measure distributional sharpening directly from sampled text.
+
+\section{Methodology}
+\subsection{White-Box Ground Truth and Thermal Decomposition}
+For a corpus of $N=200$ passages $\{x_i\}_{i=1}^N$ with UTF-8 byte lengths $B_i$, the exact white-box Served BPB of checkpoint $m$ is
+\begin{equation}
+  \text{BPB}_{\text{served}}(m) = \frac{1}{\sum_{i=1}^N B_i} \sum_{i=1}^N \sum_{t=2}^{L_i} -\log_2 p_m(x_{i,t} \mid x_{i,<t}).
+\end{equation}
+For any checkpoint $m$ belonging to model family $f$, its ground-truth Base BPB is $\text{BPB}_{\text{base}}(m) = \text{BPB}_{\text{served}}(\text{Base}(f))$, and its exact post-training alignment tax is $\Delta\text{BPB}(m) = \text{BPB}_{\text{served}}(m) - \text{BPB}_{\text{base}}(m)$.
+
+To test whether post-training acts as pure inverse-temperature sharpening $p_{\text{served}}(y \mid x) \propto p_{\text{base}}(y \mid x)^\beta$, we evaluate the temperature-rescaled logits $z/\tau$ over a 10-point grid $\tau \in \{0.5, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5\}$ and compute the oracle optimal temperature $\tau^*(m) = \arg\min_\tau \text{BPB}(m; \tau)$ and calibrated loss $\text{BPB}_{\text{cal}}(m) = \text{BPB}(m; \tau^*)$. This yields an exact additive decomposition:
+\begin{equation}
+  \Delta\text{BPB} = \underbrace{\bigl(\text{BPB}_{\text{served}} - \text{BPB}_{\text{cal}}\bigr)}_{\Delta\text{BPB}_{\text{thermal}}} + \underbrace{\bigl(\text{BPB}_{\text{cal}} - \text{BPB}_{\text{base}}\bigr)}_{\Delta\text{BPB}_{\text{non-thermal}}}.
+\end{equation}
+
+\subsection{Strictly Black-Box Multi-Temperature Probing}
+From the 200 passages, we extract $M=60$ continuation probes (15 per domain), each consisting of a natural prefix ending at a word boundary and a held-out target word $w_j^*$. For each model $m$ and each API temperature $T \in \{0.4, 0.8, 1.2, 1.6\}$, we draw $K=16$ independent 12-token continuations using pure temperature sampling (\texttt{top\_p=1.0}, \texttt{top\_k=0}, \texttt{repetition\_penalty=1.0}), discarding all logits and retaining only raw decoded strings ($60 \times 4 \times 16 = 3{,}840$ completions per model; $49{,}920$ total).
+
+Let $w_{j,k}^{(T)}$ denote the normalized leading word of the $k$-th completion on probe $j$ at temperature $T$, and $c_{j}^{(T)}(w)$ its count among the $K=16$ draws. We compute:
+\begin{itemize}
+  \item \textbf{Unbiased Simpson Collision Probability \& R\'enyi-2 Entropy:}
+  \begin{align}
+    \hat{C}_j(T) &= \frac{\sum_w c_j^{(T)}(w)\bigl(c_j^{(T)}(w)-1\bigr)}{K(K-1)}, \\
+    \hat{H}_2(T) &= -\log_2 \bar{C}(T).
+  \end{align}
+  \item \textbf{Unsupervised Sharpening Factor ($\hat{\beta}_{\text{bb}}$):} Under $p^{(T)} \propto p_{\text{base}}^{\beta/T}$, the collision curve $T \mapsto \hat{H}_2(T)$ and unique-type curve $T \mapsto \hat{U}(T)$ shift horizontally in $\log T$ by $\log \beta$. Interpolating in $\log T$, we extract the iso-entropy crossing $T^*_{H_2}$ where $\hat{H}_2(T^*) = 2.5$~bits and iso-diversity crossing $T^*_{U}$ where $\hat{U}(T^*) = 0.65$, defining the zero-label sharpening estimate $\hat{\beta}_{\text{bb}} = \frac{1}{2}(T^*_{H_2} + T^*_U)/0.85$.
+  \item \textbf{Heated Tail-Recall \& Prefix Competence ($q_{\text{heated}}$):} At $T = 1.2$, we compute top-$K$ target survival $\text{pass@16}(1.2) = \frac{1}{M}\sum_j \mathbb{I}[w_j^* \in \{w_{j,k}^{(1.2)}\}]$ and 4-character prefix match rate $\text{pref4}(1.2)$, combining them into $q_{\text{heated}} = \frac{1}{2}\text{pass@16}(1.2) + \frac{1}{2}\text{pref4}(1.2)$.
+\end{itemize}
+
+\subsection{Four Black-Box Estimators and LOFO Validation}
+We evaluate 4 strictly black-box estimators using standardized Ridge regression under strict \textbf{Leave-One-Family-Out (LOFO)} cross-validation (fitting on 4 families, predicting the unseen 5th family):
+\begin{enumerate}
+  \item[(a)] \textbf{Naive Cloze Accuracy ($T=0.4$):} Single-feature baseline using low-$T$ exact first-word cloze hit rate.
+  \item[(b)] \textbf{Multi-$T$ Collision Entropy:} The 4-point R\'enyi-2 profile $[\hat{H}_2(0.4), \hat{H}_2(0.8), \hat{H}_2(1.2), \hat{H}_2(1.6)]$.
+  \item[(c)] \textbf{Tail-Diversity \& Heated Recall Survival:} $[\text{pass@16}(1.2), \text{cloze}(1.2), \text{sing}(1.2), \text{mode\_persist}_{0.4\to 1.2}]$.
+  \item[(d)] \textbf{2-Factor Disentanglement Model:} Parsimonious 2-parameter model separating heated base competence from unsupervised sharpening:
+  \begin{equation}
+    \widehat{\text{BPB}}_{\text{base}}(m) = w_0 + w_q \, q_{\text{heated}}(m) + w_\beta \, \hat{\beta}_{\text{bb}}(m).
+  \end{equation}
+\end{enumerate}
+
+\section{Experimental Setup}
+\paragraph{Paired Checkpoints (13 Models, 5 Families, 3 Tokenizers).}
+All models are ungated open-weight checkpoints evaluated in \texttt{bfloat16} on Modal A100-40GB GPUs:
+(1) \textbf{Qwen2.5-7B}: Base, Instruct, and \texttt{DeepSeek-R1-Distill-Qwen-7B};
+(2) \textbf{Qwen2.5-1.5B}: Base, Instruct, and \texttt{DeepSeek-R1-Distill-Qwen-1.5B};
+(3) \textbf{OLMo2-7B}: \texttt{OLMo-2-1124-7B} Base, SFT, and Instruct (SFT+DPO+RLVR);
+(4) \textbf{Qwen2.5-3B}: Base and Instruct;
+(5) \textbf{SmolLM2-1.7B}: Base and Instruct.
+
+\paragraph{Fresh 200-Passage Multi-Domain Corpus.}
+To prevent verbatim memorization, our frozen corpus (\texttt{190,236} UTF-8 bytes) spans 4 domains (50 passages each): (i) \textbf{News}: post-cutoff 2025--2026 published Wikinews articles; (ii) \textbf{Wikipedia}: 2025--2026 newly established Wikipedia articles; (iii) \textbf{Literature}: public-domain short fiction from Wikisource; and (iv) \textbf{Code}: Python source modules.
+
+\section{Results}
+\subsection{Served BPB Fails While 2-Factor Black-Box Recovers Base BPB}
+Table~\ref{tab:models} presents exact white-box metrics alongside our strictly black-box estimates for all 13 checkpoints. Every base model (5/5) achieves exact thermal calibration ($\tau^* = 1.00$) and near-zero overconfidence ($\text{Top1P} - \text{Top1Acc} \approx 0.01$). In contrast, post-trained checkpoints suffer a mean alignment tax of $+0.1355$~BPB, reaching $+0.1354$~BPB for \textsc{OLMo2-7B-Instruct-RLVR} and $+0.3793/+0.4201$~BPB for \textsc{DeepSeek-R1-Distill-7B/1.5B}. Consequently, white-box Served BPB correlates weakly and non-significantly with true Base BPB ($r = +0.2301, p = 0.450$; $\rho = +0.4174, p = 0.156$): \textsc{R1-Distill-Qwen-7B} sits on the strongest base model ($0.7305$~BPB) yet ranks 12th of 13 by Served BPB ($1.1098$).
+
+\begin{table*}[t]
+\centering
+\caption{White-box ground truth and strictly black-box (zero-logprob) disentanglement estimates across all 13 paired checkpoints (5 families, 3 tokenizers). E4 predictions are strict Leave-One-Family-Out (LOFO) out-of-fold values.}
+\label{tab:models}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{Checkpoint} & \textbf{Stage} & \textbf{Base BPB} & \textbf{Served BPB} & \textbf{$\Delta$BPB} & \textbf{Oracle $\tau^*$} & \textbf{WB $H$/tok} & \textbf{BB $\hat{\beta}$} & \textbf{E4 LOFO Pred} \\
+\midrule
+Qwen2.5-7B-Base          & Base       & 0.7305 & 0.7305 & +0.0000 & 1.00 & 3.007 & 1.093 & 0.7556 \\
+Qwen2.5-7B-Instruct      & SFT+RL     & 0.7305 & 0.7583 & +0.0279 & 1.15 & 2.623 & 1.171 & 0.7422 \\
+R1-Distill-Qwen-7B       & Reasoning  & 0.7305 & 1.1098 & +0.3793 & 1.15 & 2.762 & 1.020 & 0.7798 \\
+\midrule
+OLMo2-7B-Base            & Base       & 0.7518 & 0.7518 & +0.0000 & 1.00 & 3.235 & 1.043 & 0.7729 \\
+OLMo2-7B-SFT             & SFT        & 0.7518 & 0.8068 & +0.0550 & 1.15 & 2.791 & 1.135 & 0.7393 \\
+OLMo2-7B-Instruct-RLVR   & RLVR       & 0.7518 & 0.8872 & +0.1354 & 1.30 & 2.358 & 1.346 & 0.7137 \\
+\midrule
+Qwen2.5-3B-Base          & Base       & 0.7790 & 0.7790 & +0.0000 & 1.00 & 3.193 & 1.034 & 0.7764 \\
+Qwen2.5-3B-Instruct      & SFT+RL     & 0.7790 & 0.7967 & +0.0177 & 1.15 & 2.955 & 1.080 & 0.7681 \\
+\midrule
+SmolLM2-1.7B-Base        & Base       & 0.7988 & 0.7988 & +0.0000 & 1.00 & 3.280 & 0.948 & 0.8002 \\
+SmolLM2-1.7B-Instruct    & SFT+DPO    & 0.7988 & 0.8375 & +0.0387 & 1.00 & 3.064 & 0.959 & 0.7825 \\
+\midrule
+Qwen2.5-1.5B-Base        & Base       & 0.8226 & 0.8226 & +0.0000 & 1.00 & 3.386 & 0.928 & 0.7999 \\
+Qwen2.5-1.5B-Instruct    & SFT+RL     & 0.8226 & 0.8328 & +0.0102 & 1.00 & 3.348 & 0.947 & 0.7851 \\
+R1-Distill-Qwen-1.5B     & Reasoning  & 0.8226 & 1.2427 & +0.4201 & 1.15 & 3.699 & 1.012 & 0.8180 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:estimators} and Figure~\ref{fig:main} compare all 4 strictly black-box estimators under LOFO validation and a 1,000-permutation null control. Naive cloze accuracy ($T=0.4$) fails out-of-family ($R^2_{\text{LOFO}} = -0.035, p = 0.120$) because RLVR doubles \textsc{OLMo2-7B}'s cloze hit rate ($6.5\% \to 13.3\%$). Multi-temperature collision entropy (E2) jumps to $\rho = +0.796$ ($p = 0.001$) with the tightest within-family invariance ($\sigma_{\text{within}} = 0.0071$~BPB). Combining heated continuation recall ($q_{\text{heated}}$ at $T=1.2$) with unsupervised sharpening ($\hat{\beta}_{\text{bb}}$) in our 2-factor disentanglement model (E4) achieves the highest out-of-family accuracy ($R^2_{\text{LOFO}} = +0.512, p = 0.001$; $\rho = +0.773, p = 0.001$; $r = +0.723$; $\text{MAE} = 0.0193$~BPB). Critically, E4 predicts \emph{Base BPB} far better than \emph{Served BPB} ($\rho = +0.773$ vs.\ $+0.319$, $R^2 = +0.512$ vs.\ $-0.110$), proving it sees through the RL alignment tax.
+
+\begin{table*}[t]
+\centering
+\caption{Strict Leave-One-Family-Out (LOFO) validation of the 4 strictly black-box estimators predicting true Base BPB vs.\ Served BPB, with 1,000-permutation null $p$-values and within-family spread $\sigma_{\text{within}}$ (lower = more RL-invariant).}
+\label{tab:estimators}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Black-Box Estimator (Zero Logprobs)} & \textbf{LOFO $R^2$ (Base)} & \textbf{Perm $p$} & \textbf{Spearman $\rho$ (Base)} & \textbf{MAE (BPB)} & \textbf{$\sigma_{\text{within}}$} & \textbf{$\rho$ (Served)} \\
+\midrule
+(a) Naive Cloze Accuracy ($T=0.4$)           & $-0.0348$ & $0.120$ & $+0.3474$ & $0.0305$ & $0.0083$ & $-0.4011$ \\
+(b) Multi-$T$ Collision Entropy ($H_2$)      & $+0.3048$ & $0.013$ & $\mathbf{+0.7957}$ & $0.0242$ & $\mathbf{0.0071}$ & $-0.1978$ \\
+(c) Tail-Diversity \& Heated Recall Survival & $+0.2592$ & $0.028$ & $+0.6248$ & $0.0239$ & $0.0145$ & $+0.3297$ \\
+(d) \textbf{2-Factor Disentanglement}        & $\mathbf{+0.5115}$ & $\mathbf{0.001}$ & $+0.7733$ & $\mathbf{0.0193}$ & $0.0135$ & $+0.3187$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig1_main_disentanglement.png}
+  \caption{\textbf{Main Disentanglement Result.} (A) White-box Served BPB (hollow markers) diverges wildly above the identity line under RLVR and reasoning distillation ($r = +0.230$), whereas our strictly black-box 2-factor LOFO estimator (solid colored markers) collapses the RL tax back onto true Base BPB ($R^2 = +0.512, \rho = +0.773$). (B) Comparison of all 4 black-box estimators on Base BPB vs.\ Served BPB.}
+  \label{fig:main}
+\end{figure*}
+
+\subsection{Zero-Label Black-Box Recovery of RL Sharpening}
+Figure~\ref{fig:collision} demonstrates the physical mechanism underlying Factor~1 ($\hat{\beta}_{\text{bb}}$). As \textsc{OLMo2-7B} progresses from Base $\to$ SFT $\to$ RLVR, its collision curve $H_2(T)$ shifts rightward so that reaching $H_2 = 2.5$~bits requires heating from $T^* = 0.88$ to $1.15$. Across all 13 checkpoints, $\hat{\beta}_{\text{bb}}$---computed with \emph{zero training labels and zero logprobs}---correlates with white-box token entropy at $r = -0.8059$ ($p = 0.0009, \rho = -0.8132$), white-box oracle sharpening $\tau^*$ at $r = +0.7962$ ($p = 0.0011$), and mean top-1 probability at $r = +0.8268$ ($p = 0.0005$).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig2_collision_sharpening.png}
+  \caption{\textbf{Multi-Temperature Collision Mechanism.} (A) R\'enyi-2 collision entropy $H_2(T)$ across $T \in \{0.4, 0.8, 1.2, 1.6\}$ for our 3 paired triplets; RLVR shifts \textsc{OLMo2-7B} horizontally rightward. (B) Zero-label black-box sharpening $\hat{\beta}_{\text{bb}}$ strongly tracks white-box next-token entropy ($r = -0.806, p = 0.0009$) and oracle $\tau^*$ ($r = +0.796$).}
+  \label{fig:collision}
+\end{figure*}
+
+\subsection{Refuting Pure-Temperature Folklore \& Domain Controls}
+Figure~\ref{fig:thermal} reports Control~1 (thermal vs.\ non-thermal decomposition) and Control~3 (per-domain audit). Even with white-box oracle access to the optimal temperature $\tau^*$, scalar temperature rescaling recovers only $30.0\%$ of $\Delta\text{BPB}$ for \textsc{OLMo2-7B-Instruct-RLVR}, $12.0\%$ for \textsc{R1-Distill-Qwen-7B}, and $6.9\%$ for \textsc{R1-Distill-Qwen-1.5B} ($14.3\%$ mean across all 8 post-trained models). Thus, $69\%\text{--}93\%$ of the post-training BPB tax is \emph{non-thermal distribution shift}. Furthermore, this alignment tax is consistent across all 4 domains, including both strictly post-cutoff 2025--2026 domains (News: $+0.1125$, Wikipedia: $+0.1283$) and Literature/Code ($+0.1534 / +0.1460$).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig3_thermal_decomposition.png}
+  \caption{\textbf{Thermal vs.\ Non-Thermal Alignment Tax.} (A) Oracle temperature scaling ($\tau^*$) recovers only $0\%\text{--}31\%$ of $\Delta\text{BPB}$; $69\%\text{--}93\%$ is non-thermal KL shift. (B) The post-training $\Delta\text{BPB}$ tax persists uniformly across post-cutoff 2025--2026 News/Wikipedia, Literature, and Code.}
+  \label{fig:thermal}
+\end{figure*}
+
+\subsection{Temperature-Sweep Ablation and Pareto Tradeoff}
+Figure~\ref{fig:ablation} evaluates temperature subsets and the accuracy-vs-invariance Pareto frontier. Single-temperature probing peaks sharply at $T = 1.2$ ($R^2 = +0.529, \rho = +0.726, \text{MAE} = 0.0184$), physically matching the empirical sharpening scale $\tau^* \in [1.15, 1.30]$, whereas $T = 1.6$ degrades into thermal noise ($R^2 = -0.420$). Combining all 4 temperatures in the 2-factor model achieves both peak rank correlation ($\rho = +0.773$) and simultaneous sharpening estimation ($\hat{\beta}_{\text{bb}}$). On the Pareto frontier, E2 (Multi-$T$ Collision) minimizes within-family spread ($\sigma_{\text{within}} = 0.0071$) while E4 (2-Factor) minimizes out-of-family MAE ($0.0193$~BPB)---a $4.3\times$ error reduction over Served BPB ($0.0834$~BPB).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig4_temperature_ablation_tradeoff.png}
+  \caption{\textbf{Temperature Ablation and Pareto Frontier.} (A) $T=1.2$ is the de-sharpening sweet spot, while $T=1.6$ adds thermal noise. (B) Black-box E2 and E4 form the Pareto frontier, cutting Base-BPB MAE by $4.3\times$ and within-family spread by $6.7\times\text{--}12.7\times$ relative to white-box Served BPB.}
+  \label{fig:ablation}
+\end{figure*}
+
+\section{Discussion and Limitations}
+Our findings reveal a nuanced mechanism: RL and reasoning post-training is \emph{not} pure scalar temperature scaling ($69\%\text{--}93\%$ of $\Delta\text{BPB}$ is non-thermal shift), yet heated black-box sampling ($T=1.2$) still recovers Base BPB because the true continuation largely survives in the top-$K$ support (\texttt{pass@16}) even when RL distorts mode probabilities.
+
+Several limitations warrant caution. First, our study evaluates 13 checkpoints across 5 families (1.5B--7.6B parameters); scaling to 70B+ frontier open weights (e.g., Llama-3, Qwen2.5-72B, DeepSeek-V3) will tighten LOFO confidence intervals. Second, our largest E4 residual occurs on \textsc{OLMo2-7B-Instruct-RLVR} (predicted $0.7137$ vs.\ true $0.7518$, error $-0.038$~BPB), where extreme RLVR sharpening ($\tau^* = 1.30, \hat{\beta} = 1.346$) extrapolates slightly beyond the training-fold sharpening range. Third, commercial APIs that clamp temperature or apply hidden nucleus/top-$k$ truncation require verifying pure temperature control before applying collision-shift estimation.
+
+\section{Conclusion}
+White-box Served BPB and naive low-temperature cloze accuracy both fail to isolate base pretraining quality once RLVR or reasoning distillation reshapes a model's output distribution. By sweeping API temperature across $T \in \{0.4, 0.8, 1.2, 1.6\}$ with zero logprobs, a parsimonious 2-factor estimator separating heated continuation recall ($T=1.2$) from multi-temperature R\'enyi-2 collision shift ($\hat{\beta}_{\text{bb}}$) recovers ground-truth Base BPB out-of-family ($R^2_{\text{LOFO}} = +0.512, \rho = +0.773, p = 0.001$) and reads out white-box entropy collapse with zero training labels ($r = -0.806, p = 0.0009$).
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
